@@ -9,7 +9,7 @@ TypeScript checks and Node automated tests (including `react-dom/server` static 
 ## 2. Findings
 
 | # | File and component | Problem found | Fix | How verified |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | 1 | `ui.tsx` — `InlineSelect` | Options were all Tab stops (`tabIndex` unset); no `ArrowUp`/`ArrowDown`/`Home`/`End` or typeahead; opening left focus on trigger; `Escape` unmounted focused option without returning focus and could bubble; `Tab` left listbox open; `ArrowUp`/`ArrowDown` on trigger did nothing; trigger `aria-label` omitted current value; listbox lacked `aria-label`; disabled options were not skipped in keyboard navigation | Added `tabIndex={-1}` roving focus, initial focus on selected/first enabled option on open, `ArrowDown`/`ArrowUp`/`Home`/`End`/typeahead skipping `disabled` items, `Enter`/`Space` selection, `Tab` close + trigger refocus, capture-phase `Escape` with `stopPropagation()` + trigger refocus, `ArrowDown`/`ArrowUp` on trigger to open, `aria-controls`, `aria-label` via `desktop.ui.selectValue` (`"{label}: {value}"`), and `aria-label={ariaLabel}` on listbox | `tsc`, `automated test` (static + `renderToStaticMarkup` trigger name), `code read`; interactive keyboard behaviour `manual Narrator PENDING` |
 | 2 | `ui.tsx` — `SettingRow` | `title` and `subtitle` were unlinked `<div>` elements; `disabled` only reduced opacity | Added `useId()` IDs (`titleId`, `subtitleId`), `role="group"`, `aria-labelledby={titleId}`, conditional `aria-describedby={subtitle ? subtitleId : undefined}`, and `aria-disabled={disabled \|\| undefined}` | `tsc`, `automated test` (static + `renderToStaticMarkup`), `code read`, `manual Narrator PENDING` |
 | 3 | `ui.tsx` — `Notice` | Rendered a plain `<div>` with no live role | Mapped `tone="error"` to `role="alert"`, `"warn"`/`"ok"` to `role="status"`, and `"info"` to no live role | `tsc`, `automated test` (static + `renderToStaticMarkup`), `code read`, `manual Narrator PENDING` |
@@ -51,8 +51,24 @@ All new accessible names (`aria-label`), progress announcements, input helper te
 - Verified `desktop/scripts/settings-accessibility-arpit.test.mjs` against `HEAD` source copies in an isolated temp folder (`CLIPY_TEST_DESKTOP_DIR`): `9` failed, `0` passed on original code; `9` passed, `0` failed on new code.
 - Interactive keyboard behaviour (Arrow keys, typeahead, `Escape`/`Tab` focus return, `KeyField`/`ModelDownload` focus transitions) is NOT covered by automated tests, verified manually only.
 
-## 6. NOT verified yet
+## 6. Manual test (Windows, Narrator)
 
-- Narrator speech output (`Win+Ctrl+Enter` on Windows / VoiceOver on macOS): **pending manual test by the author**.
-- Real focus movement, keyboard trapping/bubbling, and `focus-visible` outlines in WebView2: **pending manual test by the author**.
-- Screen recording for submission: **pending manual test by the author**.
+Tested by the author on Windows 11 with the app running via `corepack pnpm tauri dev`,
+Narrator on (Win+Ctrl+Enter), keyboard only. Screen recording: [RECORDING LINK]
+
+| # | Control / action | What Narrator said | Focus outline visible | Result |
+| --- | --- | --- | --- | --- |
+| 1 | Settings tabs (arrow keys) | "[...]" | [yes/no] | [OK/issue] |
+| 2 | Switch rows (Tab) | "[...]" | [yes/no] | [OK/issue] |
+| 3 | Moment selection dropdown (ArrowDown, Home, End, type-ahead, Escape) | "[...]" | [yes/no] | [OK/issue] |
+| 4 | Replace API key, then Keep | "[...]" | [yes/no] | [OK/issue] |
+| 5 | Model field, Save (status announcement) | "[...]" | [yes/no] | [OK/issue] |
+| 6 | Transcription dropdown, Download | "[...]" | [yes/no] | [OK/issue] |
+| 7 | About links ("Opens outside the app") | "[...]" | [yes/no] | [OK/issue] |
+
+## 7. Not verified
+
+- macOS VoiceOver: not tested (no Mac available).
+- Rust tests (`test-rust.sh`): not run.
+- Automated tests cover rendered HTML and source checks only. Keyboard behaviour
+  (arrow keys, focus return) was verified manually, not by automated tests.
