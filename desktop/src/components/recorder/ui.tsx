@@ -1,5 +1,8 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { useTranslations } from "use-intl";
+
+export const FOCUS =
+  "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sheet-link";
 
 export type IconName =
   | "monitor"
@@ -173,7 +176,7 @@ export function OnOffPill({
         e.stopPropagation();
         onClick();
       }}
-      className={`shrink-0 rounded-lg px-3.5 py-1.5 text-sm font-semibold transition-colors ${
+      className={`shrink-0 rounded-lg px-3.5 py-1.5 text-sm font-semibold transition-colors ${FOCUS} ${
         on ? "bg-emerald-700 text-white hover:bg-emerald-800" : "bg-stone-500 text-white hover:bg-ink-600"
       } disabled:opacity-50`}
     >
@@ -248,11 +251,13 @@ export function Switch({
       role="switch"
       aria-checked={checked}
       aria-label={label}
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+      aria-disabled={disabled || undefined}
+      onClick={() => {
+        if (!disabled) onChange(!checked);
+      }}
+      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${FOCUS} ${
         checked ? "bg-flash-500" : "bg-stone-400"
-      } disabled:opacity-50`}
+      } aria-disabled:opacity-50`}
     >
       <span
         className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform ${
@@ -279,8 +284,16 @@ export function SettingRow({
   children?: ReactNode;
   disabled?: boolean;
 }) {
+  const titleId = useId();
+  const subtitleId = useId();
   return (
-    <div className={`border-b border-subtle px-5 py-4 ${disabled ? "opacity-50" : ""}`}>
+    <div
+      role="group"
+      aria-labelledby={titleId}
+      aria-describedby={subtitle ? subtitleId : undefined}
+      aria-disabled={disabled || undefined}
+      className={`border-b border-subtle px-5 py-4 ${disabled ? "opacity-50" : ""}`}
+    >
       <div className="flex items-center gap-3">
         {icon && (
           <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-row text-ink-text">
@@ -288,8 +301,8 @@ export function SettingRow({
           </span>
         )}
         <div className="min-w-0 flex-1">
-          <div className="text-[17px] font-semibold leading-tight text-ink-text">{title}</div>
-          {subtitle && <div className="mt-0.5 text-[13px] leading-snug text-ink-secondary">{subtitle}</div>}
+          <div id={titleId} className="text-[17px] font-semibold leading-tight text-ink-text">{title}</div>
+          {subtitle && <div id={subtitleId} className="mt-0.5 text-[13px] leading-snug text-ink-secondary">{subtitle}</div>}
         </div>
         {trailing && <div className="shrink-0">{trailing}</div>}
       </div>
@@ -299,7 +312,7 @@ export function SettingRow({
 }
 
 export function SectionTitle({ children }: { children: ReactNode }) {
-  return <div className="px-5 pb-2 pt-5 text-[19px] font-bold text-ink-text">{children}</div>;
+  return <h2 className="px-5 pb-2 pt-5 text-[19px] font-bold text-ink-text">{children}</h2>;
 }
 
 /** Back arrow + title, shared by every sub-screen. */
@@ -311,7 +324,7 @@ export function ScreenHeader({ title, onBack, trailing }: { title: string; onBac
         type="button"
         onClick={onBack}
         aria-label={t("back")}
-        className="flex h-9 w-9 items-center justify-center rounded-full text-ink-text hover:bg-row"
+        className={`flex h-9 w-9 items-center justify-center rounded-full text-ink-text hover:bg-row ${FOCUS}`}
       >
         <Icon name="chevronLeft" size={22} />
       </button>
@@ -333,17 +346,35 @@ export function Tabs<T extends string>({
 }) {
   const index = Math.max(0, tabs.findIndex((t) => t.value === value));
   const width = 100 / tabs.length;
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const onTabKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, i: number) => {
+    if (tabs.length === 0) return;
+    let next = -1;
+    if (e.key === "ArrowRight") next = (i + 1) % tabs.length;
+    else if (e.key === "ArrowLeft") next = (i - 1 + tabs.length) % tabs.length;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = tabs.length - 1;
+    if (next < 0) return;
+    e.preventDefault();
+    onChange(tabs[next].value);
+    tabRefs.current[next]?.focus();
+  };
   return (
     <div className="relative mx-5 shrink-0 border-b border-subtle">
       <div className="flex" role="tablist">
-        {tabs.map((tab) => (
+        {tabs.map((tab, i) => (
           <button
             key={tab.value}
+            ref={(el) => {
+              tabRefs.current[i] = el;
+            }}
             type="button"
             role="tab"
+            tabIndex={tab.value === value ? 0 : -1}
             aria-selected={tab.value === value}
             onClick={() => onChange(tab.value)}
-            className={`flex-1 whitespace-nowrap pb-3 pt-2 text-[15px] font-semibold transition-colors ${
+            onKeyDown={(e) => onTabKeyDown(e, i)}
+            className={`flex-1 whitespace-nowrap rounded-t-lg pb-3 pt-2 text-[15px] font-semibold transition-colors ${FOCUS} focus-visible:outline-offset-[-2px] ${
               tab.value === value ? "text-ink-text" : "text-ink-secondary hover:text-ink-text"
             }`}
           >
@@ -521,54 +552,186 @@ export function InlineSelect<T extends string>({
   onChange: (v: T) => void;
   ariaLabel: string;
 }) {
+  const t = useTranslations("desktop.ui");
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const typeaheadRef = useRef<{ query: string; timer: number | undefined }>({ query: "", timer: undefined });
+  const wasOpenRef = useRef(false);
+  const listboxId = useId();
   const current = items.find((i) => i.value === value) ?? items[0];
+
+  const findEnabledIndex = (start: number, step: 1 | -1): number => {
+    if (items.length === 0) return -1;
+    for (let offset = 0; offset < items.length; offset += 1) {
+      const idx = (start + step * offset + items.length) % items.length;
+      if (!items[idx]?.disabled) return idx;
+    }
+    return -1;
+  };
+
+  const closeAndFocusTrigger = () => {
+    setOpen(false);
+    triggerRef.current?.focus();
+  };
+
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      const selectedIdx = items.findIndex((i) => i.value === value && !i.disabled);
+      const firstIdx = findEnabledIndex(0, 1);
+      const targetIdx = selectedIdx >= 0 ? selectedIdx : firstIdx;
+      if (targetIdx >= 0) optionRefs.current[targetIdx]?.focus();
+    }
     function onDoc(e: MouseEvent): void {
       if (!wrapRef.current?.contains(e.target as Node)) setOpen(false);
     }
     function onKey(e: KeyboardEvent): void {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeAndFocusTrigger();
+      }
     }
     document.addEventListener("mousedown", onDoc);
-    document.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey, true);
     return () => {
       document.removeEventListener("mousedown", onDoc);
-      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("keydown", onKey, true);
+      if (typeaheadRef.current.timer !== undefined) {
+        window.clearTimeout(typeaheadRef.current.timer);
+        typeaheadRef.current.timer = undefined;
+      }
+      typeaheadRef.current.query = "";
     };
   }, [open]);
+
+  const onListboxKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    const currentIdx = optionRefs.current.findIndex((el) => el === document.activeElement);
+    const fallbackIdx = currentIdx >= 0 ? currentIdx : items.findIndex((i) => i.value === value && !i.disabled);
+    if (e.key === "Tab") {
+      e.preventDefault();
+      closeAndFocusTrigger();
+      return;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeAndFocusTrigger();
+      return;
+    }
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      const next = findEnabledIndex(fallbackIdx >= 0 ? fallbackIdx + 1 : 0, 1);
+      if (next >= 0) optionRefs.current[next]?.focus();
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      const prev = findEnabledIndex(fallbackIdx >= 0 ? fallbackIdx - 1 : items.length - 1, -1);
+      if (prev >= 0) optionRefs.current[prev]?.focus();
+      return;
+    }
+    if (e.key === "Home") {
+      e.preventDefault();
+      const first = findEnabledIndex(0, 1);
+      if (first >= 0) optionRefs.current[first]?.focus();
+      return;
+    }
+    if (e.key === "End") {
+      e.preventDefault();
+      const last = findEnabledIndex(items.length - 1, -1);
+      if (last >= 0) optionRefs.current[last]?.focus();
+      return;
+    }
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      const item = currentIdx >= 0 ? items[currentIdx] : undefined;
+      if (item && !item.disabled) {
+        onChange(item.value);
+        closeAndFocusTrigger();
+      }
+      return;
+    }
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      const ch = e.key.toLowerCase();
+      if (typeaheadRef.current.timer !== undefined) window.clearTimeout(typeaheadRef.current.timer);
+      const nextQuery = typeaheadRef.current.query + ch;
+      typeaheadRef.current.query = nextQuery;
+      typeaheadRef.current.timer = window.setTimeout(() => {
+        typeaheadRef.current.query = "";
+        typeaheadRef.current.timer = undefined;
+      }, 500);
+      const start = currentIdx >= 0 ? currentIdx + 1 : 0;
+      const matchQuery = (q: string) => {
+        for (let offset = 0; offset < items.length; offset += 1) {
+          const idx = (start + offset) % items.length;
+          const item = items[idx];
+          if (!item.disabled && item.label.toLowerCase().startsWith(q)) return idx;
+        }
+        return -1;
+      };
+      let match = matchQuery(nextQuery);
+      if (match < 0 && nextQuery.length > 1) {
+        typeaheadRef.current.query = ch;
+        match = matchQuery(ch);
+      }
+      if (match >= 0) optionRefs.current[match]?.focus();
+    }
+  };
+
   return (
     <div ref={wrapRef} className="relative">
       <button
+        ref={triggerRef}
         type="button"
         aria-haspopup="listbox"
         aria-expanded={open}
-        aria-label={ariaLabel}
+        aria-controls={open ? listboxId : undefined}
+        aria-label={current ? t("selectValue", { label: ariaLabel, value: current.label }) : ariaLabel}
         onClick={() => setOpen((o) => !o)}
-        className="flex max-w-[150px] items-center gap-1 rounded-lg px-2 py-1 text-[16px] font-semibold text-ink-text hover:bg-row"
+        onKeyDown={(e) => {
+          if (!open && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+            e.preventDefault();
+            if (items.some((item) => !item.disabled)) setOpen(true);
+          }
+        }}
+        className={`flex max-w-[150px] items-center gap-1 rounded-lg px-2 py-1 text-[16px] font-semibold text-ink-text hover:bg-row ${FOCUS}`}
       >
         <span className="truncate">{current?.label ?? ""}</span>
         <Icon name="chevronDown" size={18} className={`transition-transform ${open ? "rotate-180" : ""}`} />
       </button>
       {open && (
         <div
+          id={listboxId}
           role="listbox"
+          aria-label={ariaLabel}
+          onKeyDown={onListboxKeyDown}
           className="absolute right-0 top-full z-40 mt-1 min-w-[180px] max-w-[260px] overflow-hidden rounded-xl bg-surface py-1 shadow-pop animate-pop-in"
         >
-          {items.map((item) => (
+          {items.map((item, index) => (
             <button
               key={item.value}
+              ref={(el) => {
+                optionRefs.current[index] = el;
+              }}
               type="button"
               role="option"
+              tabIndex={-1}
               aria-selected={item.value === value}
               disabled={item.disabled}
               onClick={() => {
+                if (item.disabled) return;
                 onChange(item.value);
-                setOpen(false);
+                closeAndFocusTrigger();
               }}
-              className={`block w-full truncate px-3 py-2 text-left text-[15px] ${
+              className={`block w-full truncate px-3 py-2 text-left text-[15px] ${FOCUS} focus-visible:outline-offset-[-2px] ${
                 item.value === value ? "bg-sheet-link-soft text-sheet-link" : "text-ink-text hover:bg-row"
               } disabled:opacity-50`}
             >
@@ -604,7 +767,7 @@ export function PrimaryButton({
       type="button"
       onClick={onClick}
       disabled={disabled}
-      className={`w-full rounded-2xl py-3.5 text-[17px] font-bold transition-colors disabled:opacity-60 ${toneClass}`}
+      className={`w-full rounded-2xl py-3.5 text-[17px] font-bold transition-colors disabled:opacity-60 ${FOCUS} ${toneClass}`}
     >
       {children}
     </button>
@@ -620,5 +783,6 @@ export function Notice({ tone, children }: { tone: "info" | "warn" | "error" | "
         : tone === "ok"
           ? "border-status-ok-line bg-status-ok-soft text-status-ok"
           : "border-subtle bg-row text-ink-secondary";
-  return <div className={`rounded-xl border px-3 py-2 text-[12px] leading-snug ${cls}`}>{children}</div>;
+  const role = tone === "error" ? "alert" : tone === "warn" || tone === "ok" ? "status" : undefined;
+  return <div role={role} className={`rounded-xl border px-3 py-2 text-[12px] leading-snug ${cls}`}>{children}</div>;
 }
