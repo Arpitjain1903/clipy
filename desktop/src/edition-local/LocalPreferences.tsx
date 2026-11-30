@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useLanguageChoice, type Locale } from "../lib/i18n";
+import { formatBytes } from "../vendor/i18n/format";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-shell";
 import { FOCUS, Icon, InlineSelect, Notice, SectionTitle, SettingRow } from "../components/recorder/ui";
 import { LOCAL_PROJECT_URL } from "../lib/edition";
-import { useDesktopT } from "../lib/messages";
+import { useDesktopT, type DesktopT } from "../lib/messages";
 import { deviceName, isWindows } from "../lib/platform";
 import {
   downloadLocalModel,
@@ -100,8 +102,17 @@ function keyUpdate(draft: string, replacing: boolean): KeyUpdate {
   return replacing ? { action: "clear" } : { action: "keep" };
 }
 
-function formatMegabytes(bytes: number): string {
-  return `${Math.max(1, Math.round(bytes / 1e6))} MB`;
+function providerLabel(provider: ProviderPreset, t: DesktopT): string {
+  if (provider.value === "none") return t("local.preferences.providers.none");
+  if (provider.value === "custom") return t("local.preferences.providers.custom");
+  return provider.label;
+}
+
+function transcriptionLabel(option: TranscriptionOption, t: DesktopT): string {
+  if (option.value === "apple") return t("local.preferences.transcription.apple");
+  if (option.value === "local:english-fast") return t("local.preferences.transcription.englishFast");
+  if (option.value === "local:multilingual") return t("local.preferences.transcription.multilingual");
+  return t("local.preferences.transcription.withKey", { provider: option.provider });
 }
 
 const FIELD =
@@ -122,6 +133,7 @@ function KeyField({
   onDraft,
   onReplace,
   optional,
+  t,
 }: {
   label: string;
   hasKey: boolean;
@@ -130,8 +142,8 @@ function KeyField({
   onDraft: (value: string) => void;
   onReplace: (replacing: boolean) => void;
   optional?: boolean;
+  t: DesktopT;
 }) {
-  const t = useDesktopT();
   const helpId = useId();
   const optionalHelpId = useId();
   const replaceRef = useRef<HTMLButtonElement | null>(null);
@@ -153,19 +165,19 @@ function KeyField({
       <div className="flex items-center gap-2">
         <span className="flex min-w-0 flex-1 items-center gap-1.5 text-[13px] text-ink-secondary">
           <Icon name="check" size={14} className="shrink-0 text-status-ok" />
-          {t("local.preferences.keySaved", { label })}
+          {t("local.preferences.key.saved", { label })}
         </span>
         <button
           ref={replaceRef}
           type="button"
-          aria-label={t("local.preferences.replaceKey", { label })}
+          aria-label={t("local.preferences.key.replaceLabel", { label })}
           className={SMALL_BUTTON}
           onClick={() => {
             pendingFocus.current = "input";
             onReplace(true);
           }}
         >
-          {t("local.preferences.replace")}
+          {t("local.preferences.key.replace")}
         </button>
       </div>
     );
@@ -180,21 +192,21 @@ function KeyField({
         spellCheck={false}
         aria-label={label}
         aria-describedby={describedBy}
-        placeholder={optional ? t("local.preferences.optionalPlaceholder", { label }) : label}
+        placeholder={optional ? t("local.preferences.key.optional", { label }) : label}
         value={draft}
         onChange={(event) => onDraft(event.target.value)}
         className={FIELD}
       />
       {optional && (
         <p id={optionalHelpId} className="text-[11px] leading-snug text-ink-secondary">
-          {t("local.preferences.optionalKeyHelp")}
+          {t("local.preferences.key.optionalHelp")}
         </p>
       )}
       {hasKey && (
         <div className="flex items-center gap-3 text-[12px]">
           <button
             type="button"
-            aria-label={t("local.preferences.keepSavedKeyLabel", { label })}
+            aria-label={t("local.preferences.key.keepLabel", { label })}
             className={LINK_BUTTON}
             onClick={() => {
               pendingFocus.current = "replace";
@@ -202,10 +214,10 @@ function KeyField({
               onReplace(false);
             }}
           >
-            {t("local.preferences.keepSavedKey")}
+            {t("local.preferences.key.keep")}
           </button>
           <span id={helpId} className="text-ink-secondary">
-            {t("local.preferences.removeKeyHelp")}
+            {t("local.preferences.key.removeHint")}
           </span>
         </div>
       )}
@@ -213,8 +225,15 @@ function KeyField({
   );
 }
 
-function ModelProviderSection({ settings, onSaved }: { settings: LocalSettingsDto; onSaved: (next: LocalSettingsDto) => void }) {
-  const t = useDesktopT();
+function ModelProviderSection({
+  settings,
+  onSaved,
+  t,
+}: {
+  settings: LocalSettingsDto;
+  onSaved: (next: LocalSettingsDto) => void;
+  t: DesktopT;
+}) {
   const modelHelpId = useId();
   const urlHelpId = useId();
   const stored = settings.model;
@@ -264,7 +283,10 @@ function ModelProviderSection({ settings, onSaved }: { settings: LocalSettingsDt
       onSaved(next);
       setMessage({
         tone: "ok",
-        text: preset === "none" ? t("local.preferences.savedRulesOnly") : t("local.preferences.savedProvider", { provider: info.label }),
+        text:
+          preset === "none"
+            ? t("local.preferences.model.savedRulesOnly")
+            : t("local.preferences.model.savedProvider", { provider: providerLabel(info, t) }),
       });
     } catch (err) {
       setMessage({ tone: "error", text: String(err) });
@@ -275,27 +297,28 @@ function ModelProviderSection({ settings, onSaved }: { settings: LocalSettingsDt
 
   return (
     <SettingRow
-      title={t("local.preferences.momentSelectionTitle")}
-      subtitle={t("local.preferences.momentSelectionSubtitle")}
+      title={t("local.preferences.model.title")}
+      subtitle={t("local.preferences.model.subtitle")}
       trailing={
         <InlineSelect<ModelPreset>
-          ariaLabel={t("local.preferences.momentSelectionTitle")}
+          ariaLabel={t("local.preferences.model.title")}
           value={preset}
           onChange={choose}
-          items={PROVIDERS.map((p) => ({ value: p.value, label: p.label }))}
+          items={PROVIDERS.map((p) => ({ value: p.value, label: providerLabel(p, t) }))}
         />
       }
     >
       <div className="space-y-2">
         {preset !== "none" && info.key !== "none" && (
           <KeyField
-            label={t("local.preferences.providerApiKey", { provider: info.label })}
+            label={t("local.preferences.model.providerApiKey", { provider: providerLabel(info, t) })}
             hasKey={hasKey}
             draft={keyDraft}
             replacing={replacingKey}
             onDraft={setKeyDraft}
             onReplace={setReplacingKey}
             optional={info.key === "optional"}
+            t={t}
           />
         )}
         {preset !== "none" && (
@@ -303,15 +326,19 @@ function ModelProviderSection({ settings, onSaved }: { settings: LocalSettingsDt
             <input
               type="text"
               spellCheck={false}
-              aria-label={t("local.preferences.modelLabel")}
+              aria-label={t("local.preferences.model.modelLabel")}
               aria-describedby={modelHelpId}
-              placeholder={info.defaultModel ? t("local.preferences.modelDefaultPlaceholder", { model: info.defaultModel }) : t("local.preferences.modelNamePlaceholder")}
+              placeholder={
+                info.defaultModel
+                  ? t("local.preferences.model.modelDefaultPlaceholder", { model: info.defaultModel })
+                  : t("local.preferences.model.modelPlaceholder")
+              }
               value={model}
               onChange={(event) => setModel(event.target.value)}
               className={FIELD}
             />
             <p id={modelHelpId} className="text-[11px] leading-snug text-ink-secondary">
-              {info.defaultModel ? t("local.preferences.modelDefaultHelp", { model: info.defaultModel }) : t("local.preferences.modelRequiredHelp")}
+              {info.defaultModel ? t("local.preferences.model.modelDefaultHelp", { model: info.defaultModel }) : t("local.preferences.model.modelRequiredHelp")}
             </p>
           </div>
         )}
@@ -320,15 +347,19 @@ function ModelProviderSection({ settings, onSaved }: { settings: LocalSettingsDt
             <input
               type="url"
               spellCheck={false}
-              aria-label={t("local.preferences.baseUrlLabel")}
+              aria-label={t("local.preferences.model.baseUrlLabel")}
               aria-describedby={urlHelpId}
-              placeholder={info.defaultUrl ? t("local.preferences.baseUrlDefaultPlaceholder", { url: info.defaultUrl }) : t("local.preferences.baseUrlCustomPlaceholder")}
+              placeholder={
+                info.defaultUrl
+                  ? t("local.preferences.model.baseUrlDefaultPlaceholder", { url: info.defaultUrl })
+                  : t("local.preferences.model.baseUrlPlaceholder")
+              }
               value={baseUrl}
               onChange={(event) => setBaseUrl(event.target.value)}
               className={FIELD}
             />
             <p id={urlHelpId} className="text-[11px] leading-snug text-ink-secondary">
-              {info.defaultUrl ? t("local.preferences.baseUrlDefaultHelp", { url: info.defaultUrl }) : t("local.preferences.baseUrlCustomHelp")}
+              {info.defaultUrl ? t("local.preferences.model.baseUrlDefaultHelp", { url: info.defaultUrl }) : t("local.preferences.model.baseUrlCustomHelp")}
             </p>
           </div>
         )}
@@ -368,13 +399,16 @@ function ModelDownload({
   progress,
   modelLabel,
   onDownload,
+  locale,
+  t,
 }: {
   status: LocalModelStatusDto | undefined;
   progress: LocalModelProgressDto | null;
   modelLabel: string;
   onDownload: () => void;
+  locale: Locale;
+  t: DesktopT;
 }) {
-  const t = useDesktopT();
   const progressRef = useRef<HTMLDivElement | null>(null);
   const installedRef = useRef<HTMLParagraphElement | null>(null);
   const downloadRef = useRef<HTMLButtonElement | null>(null);
@@ -395,7 +429,7 @@ function ModelDownload({
     if (!status) return;
     if (status.installed) {
       if (lastStageRef.current !== "installed" && lastStageRef.current !== null) {
-        setAnnouncement(t("local.preferences.downloadInstalled", { device: deviceName }));
+        setAnnouncement(t("local.preferences.download.installed", { device: deviceName }));
       }
       lastStageRef.current = "installed";
       lastStepRef.current = -1;
@@ -409,12 +443,12 @@ function ModelDownload({
       if (progress?.stage === "verifying") {
         if (lastStageRef.current !== "verifying") {
           lastStageRef.current = "verifying";
-          setAnnouncement(t("local.preferences.downloadVerifying"));
+          setAnnouncement(t("local.preferences.download.verifying"));
         }
       } else if (lastStageRef.current !== "downloading" || step > lastStepRef.current) {
         lastStageRef.current = "downloading";
         lastStepRef.current = step;
-        setAnnouncement(t("local.preferences.downloadProgressStep", { model: modelLabel, percent: step }));
+        setAnnouncement(t("local.preferences.download.progressStep", { model: modelLabel, percent: step }));
       }
       if (pendingFocus.current) {
         pendingFocus.current = false;
@@ -448,13 +482,13 @@ function ModelDownload({
       {status.installed ? (
         <p ref={installedRef} tabIndex={-1} className={`flex items-center gap-1.5 rounded text-[13px] text-ink-secondary ${FOCUS}`}>
           <Icon name="check" size={14} className="shrink-0 text-status-ok" />
-          {t("local.preferences.downloadInstalled", { device: deviceName })}
+          {t("local.preferences.download.installed", { device: deviceName })}
         </p>
       ) : running ? (
         <div
           ref={progressRef}
           tabIndex={-1}
-          aria-label={t("local.preferences.downloadRegionLabel", { model: modelLabel })}
+          aria-label={t("local.preferences.download.regionLabel", { model: modelLabel })}
           onFocus={() => {
             progressFocusedRef.current = true;
           }}
@@ -465,14 +499,14 @@ function ModelDownload({
         >
           <div
             role="progressbar"
-            aria-label={t("local.preferences.downloadProgressLabel", { model: modelLabel })}
+            aria-label={t("local.preferences.download.progressLabel", { model: modelLabel })}
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={percent}
             aria-valuetext={
               progress?.stage === "verifying"
-                ? t("local.preferences.downloadVerifying")
-                : t("local.preferences.downloadPercent", { percent })
+                ? t("local.preferences.download.verifying")
+                : t("local.preferences.download.percent", { percent })
             }
             className="h-1.5 overflow-hidden rounded-full bg-row"
           >
@@ -480,10 +514,10 @@ function ModelDownload({
           </div>
           <p className="text-[12px] text-ink-secondary">
             {progress?.stage === "verifying"
-              ? t("local.preferences.downloadVerifying")
-              : t("local.preferences.downloadingStatus", {
-                  received: formatMegabytes(received),
-                  total: formatMegabytes(total),
+              ? t("local.preferences.download.verifying")
+              : t("local.preferences.download.downloading", {
+                  received: formatBytes(locale, received),
+                  total: formatBytes(locale, total),
                 })}
           </p>
         </div>
@@ -495,7 +529,7 @@ function ModelDownload({
             </span>
           ) : (
             <span className="min-w-0 flex-1 text-[13px] text-ink-secondary">
-              {t("local.preferences.notDownloaded", { size: formatMegabytes(status.sizeBytes) })}
+              {t("local.preferences.download.notDownloaded", { size: formatBytes(locale, status.sizeBytes) })}
             </span>
           )}
           <button
@@ -504,15 +538,15 @@ function ModelDownload({
             className={SAVE_BUTTON}
             aria-label={
               failedError
-                ? t("local.preferences.retryDownloadLabel", { model: modelLabel })
-                : t("local.preferences.downloadLabel", { model: modelLabel })
+                ? t("local.preferences.download.retryLabel", { model: modelLabel })
+                : t("local.preferences.download.downloadLabel", { model: modelLabel })
             }
             onClick={() => {
               pendingFocus.current = true;
               onDownload();
             }}
           >
-            {failedError ? t("local.preferences.retryDownload") : t("local.preferences.download")}
+            {failedError ? t("local.preferences.download.retry") : t("local.preferences.download.button")}
           </button>
         </div>
       )}
@@ -520,8 +554,16 @@ function ModelDownload({
   );
 }
 
-function TranscriptionSection({ settings, onSaved }: { settings: LocalSettingsDto; onSaved: (next: LocalSettingsDto) => void }) {
-  const t = useDesktopT();
+function TranscriptionSection({
+  settings,
+  onSaved,
+  t,
+}: {
+  settings: LocalSettingsDto;
+  onSaved: (next: LocalSettingsDto) => void;
+  t: DesktopT;
+}) {
+  const { locale } = useLanguageChoice();
   const modelHelpId = useId();
   const stored = settings.transcription;
   const [choice, setChoice] = useState<TranscriptionChoice>(choiceOf(stored));
@@ -533,6 +575,7 @@ function TranscriptionSection({ settings, onSaved }: { settings: LocalSettingsDt
   const [models, setModels] = useState<LocalModelStatusDto[]>([]);
   const [progress, setProgress] = useState<LocalModelProgressDto | null>(null);
   const option = TRANSCRIPTION_OPTIONS.find((o) => o.value === choice) ?? TRANSCRIPTION_OPTIONS[0];
+  const optionLabel = transcriptionLabel(option, t);
   const { kind, localModel } = splitChoice(choice);
   const keyed = option.provider !== "";
   const hasKey = stored.hasApiKey && choiceOf(stored) === choice;
@@ -586,7 +629,7 @@ function TranscriptionSection({ settings, onSaved }: { settings: LocalSettingsDt
       setKeyDraft("");
       setReplacingKey(false);
       onSaved(next);
-      setMessage({ tone: "ok", text: t("local.preferences.savedTranscription") });
+      setMessage({ tone: "ok", text: t("local.preferences.transcription.saved") });
     } catch (err) {
       setMessage({ tone: "error", text: String(err) });
     } finally {
@@ -608,43 +651,46 @@ function TranscriptionSection({ settings, onSaved }: { settings: LocalSettingsDt
   if (!isWindows) {
     return (
       <SettingRow
-        title={t("local.preferences.transcriptionTitle")}
-        subtitle="On this Mac with Apple Speech, while you record. The audio never leaves this Mac."
+        title={t("local.preferences.transcription.title")}
+        subtitle={t("local.preferences.transcription.macSubtitle")}
       />
     );
   }
 
   return (
     <SettingRow
-      title={t("local.preferences.transcriptionTitle")}
-      subtitle="A downloaded model transcribes on this PC. A provider key sends the audio to that provider instead."
+      title={t("local.preferences.transcription.title")}
+      subtitle={t("local.preferences.transcription.windowsSubtitle")}
       trailing={
         <InlineSelect<TranscriptionChoice>
-          ariaLabel={t("local.preferences.transcriptionTitle")}
+          ariaLabel={t("local.preferences.transcription.title")}
           value={choice}
           onChange={choose}
-          items={TRANSCRIPTION_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+          items={TRANSCRIPTION_OPTIONS.map((o) => ({ value: o.value, label: transcriptionLabel(o, t) }))}
         />
       }
     >
       <div className="space-y-2">
-        <p aria-hidden="true" className="text-[13px] font-medium text-ink-text">{option.label}</p>
+        <p aria-hidden="true" className="text-[13px] font-medium text-ink-text">{optionLabel}</p>
         {kind === "local" && localModel && (
           <ModelDownload
             status={models.find((m) => m.id === localModel)}
             progress={progress?.model === localModel ? progress : null}
-            modelLabel={option.label}
+            modelLabel={optionLabel}
             onDownload={() => download(localModel)}
+            locale={locale}
+            t={t}
           />
         )}
         {keyed && (
           <KeyField
-            label={t("local.preferences.transcriptionApiKey", { provider: option.provider })}
+            label={t("local.preferences.transcription.providerApiKey", { provider: option.provider })}
             hasKey={hasKey}
             draft={keyDraft}
             replacing={replacingKey}
             onDraft={setKeyDraft}
             onReplace={setReplacingKey}
+            t={t}
           />
         )}
         {keyed && (
@@ -652,15 +698,15 @@ function TranscriptionSection({ settings, onSaved }: { settings: LocalSettingsDt
             <input
               type="text"
               spellCheck={false}
-              aria-label={t("local.preferences.transcriptionModelLabel")}
+              aria-label={t("local.preferences.transcription.modelLabel")}
               aria-describedby={modelHelpId}
-              placeholder={t("local.preferences.transcriptionModelPlaceholder")}
+              placeholder={t("local.preferences.transcription.modelPlaceholder")}
               value={model}
               onChange={(event) => setModel(event.target.value)}
               className={FIELD}
             />
             <p id={modelHelpId} className="text-[11px] leading-snug text-ink-secondary">
-              {t("local.preferences.transcriptionModelHelp")}
+              {t("local.preferences.transcription.modelHelp")}
             </p>
           </div>
         )}
@@ -753,11 +799,11 @@ export function LocalPreferences({ version, onWhatsNew }: { version: string | nu
 
   return (
     <>
-      <SectionTitle>AI and transcription</SectionTitle>
+      <SectionTitle>{t("local.preferences.sections.aiAndTranscription")}</SectionTitle>
       {settings ? (
         <>
-          <ModelProviderSection settings={settings} onSaved={setSettings} />
-          <TranscriptionSection settings={settings} onSaved={setSettings} />
+          <ModelProviderSection settings={settings} onSaved={setSettings} t={t} />
+          <TranscriptionSection settings={settings} onSaved={setSettings} t={t} />
         </>
       ) : loadError ? (
         <p role="alert" className="px-5 py-3 text-[12px] text-status-error">
@@ -770,14 +816,22 @@ export function LocalPreferences({ version, onWhatsNew }: { version: string | nu
       )}
       <div className="px-5 pt-3">
         <Notice tone="info">
-          {`With no model provider and ${isWindows ? "a downloaded transcription model" : "Apple Speech"}, nothing leaves this ${deviceName}. A model provider receives the transcript text, click labels and a bounded sample of pointer and key events. A transcription key sends the audio to that provider.`}
+          {t(isWindows ? "local.preferences.privacyNoticeWindows" : "local.preferences.privacyNoticeMac", { device: deviceName })}
         </Notice>
       </div>
 
-      <SectionTitle>About</SectionTitle>
-      <LinkRow label="Clipy Local" hint={appVersion ? `Version ${appVersion} · source and setup notes` : "Source and setup notes"} onClick={() => openUrl(LOCAL_PROJECT_URL)} />
-      <LinkRow label="What's new" hint="New features, and a place to try each one" external={false} onClick={onWhatsNew} />
-      <LinkRow label="Releases" hint="New versions of Clipy Local" onClick={() => openUrl(`${LOCAL_PROJECT_URL}/releases`)} />
+      <SectionTitle>{t("local.preferences.sections.about")}</SectionTitle>
+      <LinkRow
+        label="Clipy Local"
+        hint={
+          appVersion
+            ? t("local.preferences.about.versionHint", { version: appVersion })
+            : t("local.preferences.about.sourceHint")
+        }
+        onClick={() => openUrl(LOCAL_PROJECT_URL)}
+      />
+      <LinkRow label={t("settings.links.whatsNew")} hint={t("settings.links.whatsNewHint")} external={false} onClick={onWhatsNew} />
+      <LinkRow label={t("local.preferences.about.releases")} hint={t("local.preferences.about.releasesHint")} onClick={() => openUrl(`${LOCAL_PROJECT_URL}/releases`)} />
       <p className="px-5 pt-3 text-[12px] leading-snug text-ink-secondary">
         {/* The full app's name is a value, so the local edition's brand swap leaves it as Clipy. */}
         {t("local.fullApp.pitch", { fullApp: "Clipy" })}{" "}

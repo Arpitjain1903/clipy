@@ -153,8 +153,8 @@ test("KeyField manages focus between Replace and password input and avoids gener
   assert.match(block, /inputRef\.current\?\.focus\(\)/);
   assert.match(block, /pendingFocus\.current\s*=\s*"replace"/);
   assert.match(block, /replaceRef\.current\?\.focus\(\)/);
-  assert.match(block, /aria-label=\{t\("local\.preferences\.replaceKey",\s*\{\s*label\s*\}\)\}/);
-  assert.match(block, /aria-label=\{t\("local\.preferences\.keepSavedKeyLabel",\s*\{\s*label\s*\}\)\}/);
+  assert.match(block, /aria-label=\{t\("local\.preferences\.key\.replaceLabel",\s*\{\s*label\s*\}\)\}/);
+  assert.match(block, /aria-label=\{t\("local\.preferences\.key\.keepLabel",\s*\{\s*label\s*\}\)\}/);
   assert.match(block, /aria-describedby=\{describedBy\}/);
 });
 
@@ -174,7 +174,7 @@ test("LocalPreferences keeps save buttons focusable, uses persistent live region
   assert.match(downloadBlock, /<span role="alert"/);
   assert.match(downloadBlock, /tabIndex=\{-1\}/);
 
-  assert.match(prefsSource, /<p aria-hidden="true"[^>]*>\{option\.label\}<\/p>/);
+  assert.match(prefsSource, /<p aria-hidden="true"[^>]*>\{optionLabel\}<\/p>/);
   assert.match(prefsSource, /<p role="alert"[^>]*>\s*\{loadError\}\s*<\/p>/);
   assert.match(prefsSource, /<p role="status"[^>]*>\s*\{t\("local\.preferences\.loading"\)\}\s*<\/p>/);
 
@@ -186,25 +186,31 @@ test("LocalPreferences keeps save buttons focusable, uses persistent live region
 test("all locale desktop.json catalogs define every new ui and local.preferences key with matching placeholders", () => {
   const locales = ["en", "es", "hi", "ja", "pt-BR", "zh-CN"];
   const usedPrefsKeys = new Set(
-    Array.from(prefsSource.matchAll(/t\("local\.preferences\.([a-zA-Z0-9_]+)"/g), (m) => m[1]),
+    Array.from(prefsSource.matchAll(/t\("local\.preferences\.([a-zA-Z0-9_.]+)"/g), (m) => m[1]),
   );
   assert.ok(usedPrefsKeys.size > 0);
+  const getPath = (obj, dot) => dot.split(".").reduce((o, k) => (o && typeof o === "object" ? o[k] : undefined), obj);
+  const leafPaths = (obj, prefix = "") =>
+    Object.entries(obj).flatMap(([k, v]) => {
+      const next = prefix ? `${prefix}.${k}` : k;
+      return v && typeof v === "object" ? leafPaths(v, next) : [next];
+    });
   const placeholders = (text) => Array.from(text.matchAll(/\{([a-zA-Z0-9_]+)\}/g), (m) => m[1]).sort();
 
   const en = JSON.parse(readFileSync(path.join(desktopDir, "src/vendor/i18n/messages/en/desktop.json"), "utf8"));
   for (const key of usedPrefsKeys) {
-    assert.equal(typeof en.local?.preferences?.[key], "string", `en missing local.preferences.${key}`);
+    assert.equal(typeof getPath(en.local?.preferences, key), "string", `en missing local.preferences.${key}`);
   }
   assert.equal(typeof en.ui?.selectValue, "string", "en missing ui.selectValue");
 
   for (const locale of locales) {
     const data = JSON.parse(readFileSync(path.join(desktopDir, `src/vendor/i18n/messages/${locale}/desktop.json`), "utf8"));
     assert.deepEqual(placeholders(data.ui?.selectValue ?? ""), placeholders(en.ui.selectValue), `${locale} ui.selectValue placeholders`);
-    for (const key of Object.keys(en.local.preferences)) {
-      const value = data.local?.preferences?.[key];
+    for (const key of leafPaths(en.local.preferences)) {
+      const value = getPath(data.local?.preferences, key);
       assert.equal(typeof value, "string", `${locale} missing local.preferences.${key}`);
       assert.notEqual(value.trim(), "", `${locale} empty local.preferences.${key}`);
-      assert.deepEqual(placeholders(value), placeholders(en.local.preferences[key]), `${locale} placeholders for ${key}`);
+      assert.deepEqual(placeholders(value), placeholders(getPath(en.local.preferences, key)), `${locale} placeholders for ${key}`);
     }
   }
 });

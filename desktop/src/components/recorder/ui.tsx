@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { useTranslations } from "use-intl";
 
 export const FOCUS =
@@ -345,8 +345,25 @@ export function Tabs<T extends string>({
   onChange: (v: T) => void;
 }) {
   const index = Math.max(0, tabs.findIndex((t) => t.value === value));
+  // Up to three tabs share the width equally. Four (Settings) are too wide
+  // for equal shares at 340px, so each takes its label's width plus a gap,
+  // and the indicator is placed under the measured tab.
+  const compact = tabs.length > 3;
+  const buttons = useRef<Array<HTMLButtonElement | null>>([]);
+  const [bar, setBar] = useState<{ left: number; width: number } | null>(null);
+  useLayoutEffect(() => {
+    if (!compact) return;
+    const measure = () => {
+      const el = buttons.current[index];
+      if (el) setBar({ left: el.offsetLeft, width: el.offsetWidth });
+    };
+    measure();
+    // Fonts load after the first paint and change the label widths.
+    void document.fonts?.ready.then(measure);
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [compact, index, tabs]);
   const width = 100 / tabs.length;
-  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const onTabKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, i: number) => {
     if (tabs.length === 0) return;
     let next = -1;
@@ -357,16 +374,16 @@ export function Tabs<T extends string>({
     if (next < 0) return;
     e.preventDefault();
     onChange(tabs[next].value);
-    tabRefs.current[next]?.focus();
+    buttons.current[next]?.focus();
   };
   return (
     <div className="relative mx-5 shrink-0 border-b border-subtle">
-      <div className="flex" role="tablist">
+      <div className={`flex ${compact ? "justify-between gap-2" : ""}`} role="tablist">
         {tabs.map((tab, i) => (
           <button
             key={tab.value}
             ref={(el) => {
-              tabRefs.current[i] = el;
+              buttons.current[i] = el;
             }}
             type="button"
             role="tab"
@@ -374,7 +391,7 @@ export function Tabs<T extends string>({
             aria-selected={tab.value === value}
             onClick={() => onChange(tab.value)}
             onKeyDown={(e) => onTabKeyDown(e, i)}
-            className={`flex-1 whitespace-nowrap rounded-t-lg pb-3 pt-2 text-[15px] font-semibold transition-colors ${FOCUS} focus-visible:outline-offset-[-2px] ${
+            className={`${compact ? "flex-none text-[13px]" : "flex-1 text-[15px]"} whitespace-nowrap rounded-t-lg pb-3 pt-2 font-semibold transition-colors ${FOCUS} focus-visible:outline-offset-[-2px] ${
               tab.value === value ? "text-ink-text" : "text-ink-secondary hover:text-ink-text"
             }`}
           >
@@ -384,8 +401,12 @@ export function Tabs<T extends string>({
       </div>
       <span
         aria-hidden="true"
-        className="absolute bottom-[-1px] h-[3px] rounded-full bg-flash-500 transition-transform duration-200 ease-out"
-        style={{ width: `${width}%`, transform: `translateX(${index * 100}%)` }}
+        className="absolute bottom-[-1px] left-0 h-[3px] rounded-full bg-flash-500 transition-transform duration-200 ease-out"
+        style={
+          compact
+            ? { width: bar?.width ?? 0, transform: `translateX(${bar?.left ?? 0}px)` }
+            : { width: `${width}%`, transform: `translateX(${index * 100}%)` }
+        }
       />
     </div>
   );

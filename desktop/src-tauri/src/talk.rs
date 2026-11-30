@@ -1,17 +1,21 @@
 //! Talk to your agent: hold a key, talk and point, let go, and Clipy pastes
 //! what you said plus the path of the take's AREC where you were typing.
+//! A second key dictates: the same take, but only the words are pasted and
+//! the recording is thrown away.
 //!
 //! It is a short Local take with nothing new underneath. The capture, live
 //! transcript, Flare (hold Control to point) and the AREC are the ordinary
-//! Local pipeline; this module only adds the key, the lifecycle around one
+//! Local pipeline; this module only adds the keys, the lifecycle around one
 //! take, and the paste at the end.
 //!
-//! Keys (Preferences → Talk to your agent, off until chosen):
-//! - Hold the talk key (Fn, or Right Option) to talk; letting go stops the
-//!   take and pastes.
+//! Keys (Settings → Shortcuts), one per kind of take:
+//! - Show (Option by default): words and recording.
+//! - Dictate (Control by default): words only. Flare is off during a
+//!   dictation take, since holding Control is how it is started.
+//! - Hold a key to talk; letting go stops the take and pastes.
 //! - Double-tap it to talk hands-free; tap it once more to stop and paste.
 //! - Esc throws the take away and pastes nothing.
-//! - While talking, hold Control to point, exactly as in any recording.
+//! - While showing, hold Control to point, exactly as in any recording.
 //!
 //! Rules this module keeps:
 //! - A hold only starts after `HOLD_START_MS`, and a hold that turns into a
@@ -55,83 +59,126 @@ const MAX_TAKE: Duration = Duration::from_secs(300);
 /// discarded before the paste gives up on it.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const EXTERNAL_STOP_WAIT: Duration = Duration::from_secs(10);
-/// How long the paste waits for the transcript before pasting without it.
+/// How long a show take's paste waits for the transcript before pasting the
+/// path without it.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const WORDS_WAIT: Duration = Duration::from_secs(6);
+/// How long a dictation take waits for its words. The words are the whole
+/// paste, and a downloaded model transcribes the take again after Stop, so
+/// this is longer; a take still transcribing after it is kept, not trashed.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const DICTATE_WORDS_WAIT: Duration = Duration::from_secs(60);
 
+/// The show key (words and recording). The name predates dictation.
 const KEY_STORE: &str = "talk_key";
-const PASTE_STORE: &str = "talk_paste";
+const DICTATE_KEY_STORE: &str = "dictate_key";
 
-/// Which key talks. Stored as its `as_str`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum TalkKey {
-    #[default]
-    Off,
-    /// The Fn / Globe key.
-    Fn,
-    /// Right Option. Left Option is left alone: it types accents.
-    RightOption,
+/// The two kinds of talk take, each with its own key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TalkKind {
+    /// Words and the recording's AREC path: the agent sees what you showed.
+    Show,
+    /// Words only, like dictation. The recording is thrown away after.
+    Dictate,
 }
 
+impl TalkKind {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "show" => Some(Self::Show),
+            "dictate" => Some(Self::Dictate),
+            _ => None,
+        }
+    }
+}
+
+/// Which key talks. Stored as its `as_str`; set from Settings → Shortcuts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TalkKey {
+    Off,
+    /// Either Option key, the default. Control was the default briefly but
+    /// clashed with Flare.
+    #[default]
+    Option,
+    RightOption,
+    /// Either Control key. Holding it during a take is also Flare.
+    Control,
+    /// The Fn / Globe key.
+    Fn,
+    RightShift,
+    /// F1 to F20, by number.
+    Function(u8),
+}
+
+const FUNCTION_NAMES: [&str; 20] = [
+    "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14",
+    "f15", "f16", "f17", "f18", "f19", "f20",
+];
+/// macOS virtual keycodes of F1 to F20.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const FUNCTION_KEYCODES: [u16; 20] = [
+    122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90,
+];
+
 impl TalkKey {
+    /// Whether two keys share a physical key, so one press would start both
+    /// kinds of take: the same key, or Option (either side) with Right Option.
+    pub(crate) fn overlaps(self, other: Self) -> bool {
+        if self == Self::Off || other == Self::Off {
+            return false;
+        }
+        self == other
+            || matches!(
+                (self, other),
+                (Self::Option, Self::RightOption) | (Self::RightOption, Self::Option)
+            )
+    }
+
     pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
             "off" => Some(Self::Off),
-            "fn" => Some(Self::Fn),
+            "option" => Some(Self::Option),
             "right_option" => Some(Self::RightOption),
-            _ => None,
+            "control" => Some(Self::Control),
+            "fn" => Some(Self::Fn),
+            "right_shift" => Some(Self::RightShift),
+            other => FUNCTION_NAMES
+                .iter()
+                .position(|name| *name == other)
+                .map(|i| Self::Function(i as u8 + 1)),
         }
     }
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
-            Self::Fn => "fn",
+            Self::Option => "option",
             Self::RightOption => "right_option",
-        }
-    }
-}
-
-/// What lands where the user was typing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum PasteStyle {
-    /// What was said, then the AREC path.
-    #[default]
-    WordsAndPath,
-    /// The AREC path only.
-    Path,
-    /// What was said only: plain dictation. The take is still kept.
-    Words,
-}
-
-impl PasteStyle {
-    pub(crate) fn parse(value: &str) -> Option<Self> {
-        match value {
-            "words_and_path" => Some(Self::WordsAndPath),
-            "path" => Some(Self::Path),
-            "words" => Some(Self::Words),
-            _ => None,
+            Self::Control => "control",
+            Self::Fn => "fn",
+            Self::RightShift => "right_shift",
+            Self::Function(n) => FUNCTION_NAMES[(n.clamp(1, 20) - 1) as usize],
         }
     }
 
-    pub(crate) fn as_str(self) -> &'static str {
+    /// The keycode of a function key, so it is not read as "another key".
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn keycode(self) -> Option<u16> {
         match self {
-            Self::WordsAndPath => "words_and_path",
-            Self::Path => "path",
-            Self::Words => "words",
+            Self::Function(n) => Some(FUNCTION_KEYCODES[(n.clamp(1, 20) - 1) as usize]),
+            _ => None,
         }
     }
 }
 
 /// The paste for a finished take, or `None` when there is nothing to paste
-/// (dictation only, and nothing was heard).
-pub(crate) fn compose_paste(style: PasteStyle, words: Option<&str>, arec: &Path) -> Option<String> {
+/// (dictation, and nothing was heard).
+pub(crate) fn compose_paste(kind: TalkKind, words: Option<&str>, arec: &Path) -> Option<String> {
     let words = words.map(str::trim).filter(|w| !w.is_empty());
     let path = arec.to_string_lossy();
-    match style {
-        PasteStyle::Path => Some(path.into_owned()),
-        PasteStyle::Words => words.map(str::to_string),
-        PasteStyle::WordsAndPath => Some(match words {
+    match kind {
+        TalkKind::Dictate => words.map(str::to_string),
+        TalkKind::Show => Some(match words {
             Some(words) => format!("{words}\n\nClipy recording: {path}"),
             None => format!("Clipy recording: {path}"),
         }),
@@ -175,6 +222,9 @@ pub(crate) struct TalkTracker {
     /// The current press already did its job (started hands-free or stopped
     /// it); its release does nothing.
     swallow: bool,
+    /// Ignore the key until it is let go: it was held while the other kind
+    /// of take ran (Control pointing during a show take).
+    wait_release: bool,
 }
 
 impl TalkTracker {
@@ -190,7 +240,23 @@ impl TalkTracker {
         }
     }
 
+    /// The other kind of take is running: forget everything, and ignore
+    /// this key until it has been let go, so a key still held when that take
+    /// ends does not start one of its own.
+    pub(crate) fn hold_off(&mut self) {
+        *self = Self {
+            wait_release: true,
+            ..Self::default()
+        };
+    }
+
     pub(crate) fn update(&mut self, keys: TalkKeys, now_ms: u64) -> Option<TalkAction> {
+        if self.wait_release {
+            if keys.trigger {
+                return None;
+            }
+            self.wait_release = false;
+        }
         if self.active.is_some() && keys.escape {
             self.active = None;
             self.last_tap_up = None;
@@ -205,10 +271,10 @@ impl TalkTracker {
             (true, None) => {
                 self.down_since = Some(now_ms);
                 self.chorded = keys.other_key;
+                // Hands-free stops on a clean tap, decided at release: a
+                // longer press is the user holding Control to point (Flare).
                 if self.active == Some(TalkMode::HandsFree) {
-                    self.active = None;
-                    self.swallow = true;
-                    return Some(TalkAction::Stop);
+                    return None;
                 }
                 let double = self
                     .last_tap_up
@@ -225,6 +291,14 @@ impl TalkTracker {
             (true, Some(since)) => {
                 if keys.other_key {
                     self.chorded = true;
+                    // A key pressed while holding to talk means the hold was
+                    // a shortcut (Ctrl+C after a slow press): throw it away
+                    // rather than paste on release.
+                    if self.active == Some(TalkMode::Hold) {
+                        self.active = None;
+                        self.swallow = true;
+                        return Some(TalkAction::Cancel);
+                    }
                 }
                 if self.active.is_none()
                     && !self.chorded
@@ -251,6 +325,13 @@ impl TalkTracker {
                     self.active = None;
                     return Some(TalkAction::Stop);
                 }
+                if self.active == Some(TalkMode::HandsFree) {
+                    if !chorded && held < TAP_MAX_MS {
+                        self.active = None;
+                        return Some(TalkAction::Stop);
+                    }
+                    return None;
+                }
                 if self.active.is_none() && !chorded && held < TAP_MAX_MS {
                     self.last_tap_up = Some(now_ms);
                 }
@@ -263,20 +344,29 @@ impl TalkTracker {
 
 // ---------- Settings ----------
 
-pub(crate) fn talk_key(app: &AppHandle) -> TalkKey {
+fn stored_key(app: &AppHandle, store_key: &str) -> Option<TalkKey> {
     app.store(crate::commands::SETTINGS_STORE)
         .ok()
-        .and_then(|s| s.get(KEY_STORE))
+        .and_then(|s| s.get(store_key))
         .and_then(|v| v.as_str().and_then(TalkKey::parse))
-        .unwrap_or_default()
 }
 
-pub(crate) fn paste_style(app: &AppHandle) -> PasteStyle {
-    app.store(crate::commands::SETTINGS_STORE)
-        .ok()
-        .and_then(|s| s.get(PASTE_STORE))
-        .and_then(|v| v.as_str().and_then(PasteStyle::parse))
-        .unwrap_or_default()
+/// Both keys, with their defaults applied: Option shows, Control dictates.
+/// The two never share a physical key; if they somehow do, showing keeps it.
+pub(crate) fn resolve_keys(show: Option<TalkKey>, dictate: Option<TalkKey>) -> (TalkKey, TalkKey) {
+    let show = show.unwrap_or_default();
+    let dictate = dictate.unwrap_or(TalkKey::Control);
+    let dictate = if dictate.overlaps(show) {
+        TalkKey::Off
+    } else {
+        dictate
+    };
+    (show, dictate)
+}
+
+/// The show key and the dictate key.
+pub(crate) fn talk_keys(app: &AppHandle) -> (TalkKey, TalkKey) {
+    resolve_keys(stored_key(app, KEY_STORE), stored_key(app, DICTATE_KEY_STORE))
 }
 
 #[derive(Serialize)]
@@ -284,8 +374,10 @@ pub(crate) fn paste_style(app: &AppHandle) -> PasteStyle {
 pub struct TalkSettingsDto {
     /// False where talk is not built yet (everything but macOS).
     supported: bool,
+    /// The show key: words and recording.
     key: &'static str,
-    paste: &'static str,
+    /// The dictate key: words only.
+    dictate_key: &'static str,
     /// What macOS does on a Fn press: `nothing`, `input_source`, `emoji`,
     /// `dictation`, or `None` when it could not be read. Anything but
     /// `nothing` opens on top of a Fn take, so Settings says how to change it.
@@ -294,10 +386,11 @@ pub struct TalkSettingsDto {
 
 #[tauri::command]
 pub fn get_talk_settings(app: AppHandle) -> TalkSettingsDto {
+    let (show, dictate) = talk_keys(&app);
     TalkSettingsDto {
         supported: cfg!(target_os = "macos"),
-        key: talk_key(&app).as_str(),
-        paste: paste_style(&app).as_str(),
+        key: show.as_str(),
+        dictate_key: dictate.as_str(),
         fn_usage: fn_usage(),
     }
 }
@@ -306,24 +399,73 @@ pub fn get_talk_settings(app: AppHandle) -> TalkSettingsDto {
 pub fn set_talk_settings(
     app: AppHandle,
     key: Option<String>,
-    paste: Option<String>,
+    dictate_key: Option<String>,
 ) -> Result<(), String> {
     let store = app
         .store(crate::commands::SETTINGS_STORE)
         .map_err(|e| e.to_string())?;
-    if let Some(key) = key {
-        let parsed = TalkKey::parse(&key).ok_or_else(|| format!("unknown talk key: {key}"))?;
+    let parse = |value: &str| -> Result<TalkKey, String> {
+        let parsed = TalkKey::parse(value).ok_or_else(|| format!("unknown talk key: {value}"))?;
         if parsed != TalkKey::Off && !cfg!(target_os = "macos") {
             return Err("Talk to your agent is available on Mac only for now".into());
         }
-        store.set(KEY_STORE, serde_json::json!(parsed.as_str()));
+        Ok(parsed)
+    };
+    let (show, dictate) = talk_keys(&app);
+    let show_next = key.as_deref().map(parse).transpose()?;
+    let dictate_next = dictate_key.as_deref().map(parse).transpose()?;
+    let (show_final, dictate_final) = (show_next.unwrap_or(show), dictate_next.unwrap_or(dictate));
+    if show_final.overlaps(dictate_final) {
+        return Err(crate::i18n::t("errors.talkKeyInUse"));
     }
-    if let Some(paste) = paste {
-        let parsed =
-            PasteStyle::parse(&paste).ok_or_else(|| format!("unknown paste style: {paste}"))?;
-        store.set(PASTE_STORE, serde_json::json!(parsed.as_str()));
+    if let Some(next) = show_next {
+        store.set(KEY_STORE, serde_json::json!(next.as_str()));
+    }
+    if let Some(next) = dictate_next {
+        store.set(DICTATE_KEY_STORE, serde_json::json!(next.as_str()));
     }
     store.save().map_err(|e| e.to_string())
+}
+
+/// Settings → Shortcuts: waits for the next key pressed on its own and saves
+/// it as the show key (`kind` "show" or absent) or the dictate key
+/// ("dictate"). `None` when the capture was cancelled (Esc, a click, 15
+/// seconds); `Err` names a key that cannot talk or is the other kind's key.
+#[tauri::command]
+pub async fn capture_talk_key(
+    app: AppHandle,
+    kind: Option<String>,
+) -> Result<Option<&'static str>, String> {
+    let kind = match kind.as_deref() {
+        None => TalkKind::Show,
+        Some(value) => TalkKind::parse(value).ok_or_else(|| format!("unknown talk kind: {value}"))?,
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let captured = tauri::async_runtime::spawn_blocking(mac::capture_key)
+            .await
+            .map_err(|e| e.to_string())??;
+        let Some(key) = captured else {
+            return Ok(None);
+        };
+        let value = Some(key.as_str().to_string());
+        match kind {
+            TalkKind::Show => set_talk_settings(app, value, None)?,
+            TalkKind::Dictate => set_talk_settings(app, None, value)?,
+        }
+        Ok(Some(key.as_str()))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, kind);
+        Err("Talk to your agent is available on Mac only for now".into())
+    }
+}
+
+#[tauri::command]
+pub fn cancel_talk_key_capture() {
+    #[cfg(target_os = "macos")]
+    mac::cancel_capture();
 }
 
 /// `AppleFnUsageType` from `com.apple.HIToolbox`: 0 do nothing, 1 change
@@ -351,6 +493,19 @@ fn fn_usage() -> Option<&'static str> {
     None
 }
 
+/// Whether a talk take is running, from the key press until its paste. Such
+/// a take stays out of view: the popover is not brought back after it.
+pub(crate) fn take_in_progress() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mac::session_active()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// Starts the key watcher. Safe to call once at launch; does nothing off
 /// macOS.
 pub fn init(app: &AppHandle) {
@@ -360,18 +515,111 @@ pub fn init(app: &AppHandle) {
     let _ = app;
 }
 
+// CGEventFlags: the generic modifier masks, and the device-dependent bits
+// (NX_DEVICE*KEYMASK) that tell left from right. CGEventSourceKeyState
+// reports both Option keys as 58, so sides come only from these flags.
+const SHIFT_FLAG: u64 = 0x0002_0000;
+const CONTROL_FLAG: u64 = 0x0004_0000;
+const OPTION_FLAG: u64 = 0x0008_0000;
+const COMMAND_FLAG: u64 = 0x0010_0000;
+const LEFT_SHIFT_BIT: u64 = 0x2;
+const RIGHT_SHIFT_BIT: u64 = 0x4;
+const LEFT_OPTION_BIT: u64 = 0x20;
+const RIGHT_OPTION_BIT: u64 = 0x40;
+
+/// For a modifier talk key: whether it is down, and whether another modifier
+/// is down with it, which makes the press a shortcut (Option+Shift, the
+/// Control+Shift pointer). Control stays free with every key but Control
+/// itself, so Flare can point during a take. Command is never a talk key:
+/// Flare ignores Control while Command is held. `None` for keys that are not
+/// modifiers.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn modifier_keys(key: TalkKey, flags: u64) -> Option<(bool, bool)> {
+    let has = |mask: u64| flags & mask != 0;
+    Some(match key {
+        TalkKey::Option => (has(OPTION_FLAG), has(SHIFT_FLAG | COMMAND_FLAG)),
+        TalkKey::RightOption => (
+            has(OPTION_FLAG) && has(RIGHT_OPTION_BIT),
+            has(SHIFT_FLAG | COMMAND_FLAG),
+        ),
+        TalkKey::Control => (has(CONTROL_FLAG), has(SHIFT_FLAG | OPTION_FLAG | COMMAND_FLAG)),
+        TalkKey::RightShift => (
+            has(SHIFT_FLAG) && has(RIGHT_SHIFT_BIT),
+            has(COMMAND_FLAG | OPTION_FLAG),
+        ),
+        TalkKey::Off | TalkKey::Fn | TalkKey::Function(_) => return None,
+    })
+}
+
+/// The talk key a single press stands for, from the flags and the keycodes
+/// held, for Settings → Shortcuts. `Err` names a key that cannot talk.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn captured_key(flags: u64, fn_down: bool, keys_down: &[u16]) -> Option<Result<TalkKey, ()>> {
+    const FN_FLAG: u64 = 0x0080_0000;
+    let has = |mask: u64| flags & mask != 0;
+    let modifiers = [
+        (has(OPTION_FLAG) && has(RIGHT_OPTION_BIT), Ok(TalkKey::RightOption)),
+        (has(OPTION_FLAG) && has(LEFT_OPTION_BIT), Ok(TalkKey::Option)),
+        (has(CONTROL_FLAG), Ok(TalkKey::Control)),
+        // Command never talks: Flare ignores Control while it is held.
+        (has(COMMAND_FLAG), Err(())),
+        (has(SHIFT_FLAG) && has(RIGHT_SHIFT_BIT), Ok(TalkKey::RightShift)),
+        (has(SHIFT_FLAG) && has(LEFT_SHIFT_BIT), Err(())),
+        (fn_down || has(FN_FLAG), Ok(TalkKey::Fn)),
+    ];
+    let mut held: Vec<Result<TalkKey, ()>> = modifiers
+        .into_iter()
+        .filter(|(down, _)| *down)
+        .map(|(_, key)| key)
+        .collect();
+    for code in keys_down {
+        held.push(
+            FUNCTION_KEYCODES
+                .iter()
+                .position(|c| c == code)
+                .map(|i| TalkKey::Function(i as u8 + 1))
+                .ok_or(()),
+        );
+    }
+    match held.len() {
+        0 => None,
+        1 => held.pop(),
+        _ => Some(Err(())),
+    }
+}
+
+/// Where a take's transcript stands when the paste reads it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Words {
+    /// Transcription finished; `None` when nothing was heard.
+    Done(Option<String>),
+    /// Processing failed, or the wait ran out while it was still going.
+    NotReady,
+}
+
+/// What a take's status stage means for its words: `None` while they are
+/// still coming.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn words_settled(stage: &str) -> Option<bool> {
+    match stage {
+        "recording" | "transcribing" => None,
+        "failed" => Some(false),
+        _ => Some(true),
+    }
+}
+
 /// The words of a take's transcript once it has settled, for the paste.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-async fn wait_for_words(dir: &Path) -> Option<String> {
-    let deadline = std::time::Instant::now() + WORDS_WAIT;
+async fn wait_for_words(dir: &Path, wait: Duration) -> Words {
+    let deadline = std::time::Instant::now() + wait;
     loop {
-        let settled = crate::local::read_status(dir)
-            .is_some_and(|s| !matches!(s.stage.as_str(), "recording" | "transcribing"));
-        if settled {
-            return crate::local::transcript_words(dir);
+        match crate::local::read_status(dir).and_then(|s| words_settled(&s.stage)) {
+            Some(true) => return Words::Done(crate::local::transcript_words(dir)),
+            Some(false) => return Words::NotReady,
+            None => {}
         }
         if std::time::Instant::now() >= deadline {
-            return None;
+            return Words::NotReady;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -456,6 +704,7 @@ mod mac {
     }
 
     struct Session {
+        kind: TalkKind,
         phase: Phase,
         recording_id: Option<String>,
         dir: Option<PathBuf>,
@@ -466,6 +715,21 @@ mod mac {
     }
 
     static SESSION: parking_lot::Mutex<Option<Session>> = parking_lot::Mutex::new(None);
+
+    pub(super) fn session_active() -> bool {
+        SESSION.lock().is_some()
+    }
+
+    fn session_kind() -> Option<TalkKind> {
+        SESSION.lock().as_ref().map(|s| s.kind)
+    }
+
+    /// Ends the session. Flare comes back with it, in case it was a
+    /// dictation take.
+    fn clear_session() {
+        *SESSION.lock() = None;
+        crate::commands::FLARE_SUPPRESSED.store(false, Ordering::SeqCst);
+    }
 
     pub(super) fn init(app: &AppHandle) {
         if STARTED.swap(true, Ordering::SeqCst) {
@@ -480,35 +744,52 @@ mod mac {
         }
     }
 
-    fn read_keys(key: TalkKey) -> TalkKeys {
-        #[link(name = "CoreGraphics", kind = "framework")]
-        extern "C" {
-            fn CGEventSourceKeyState(state_id: u32, key: u16) -> bool;
-            fn CGEventSourceFlagsState(state_id: u32) -> u64;
-        }
-        // kCGEventFlagMaskSecondaryFn.
-        const FN_FLAG: u64 = 0x0080_0000;
-        const KVK_FUNCTION: u16 = 0x3F;
-        const KVK_RIGHT_OPTION: u16 = 0x3D;
-        const KVK_ESCAPE: u16 = 0x35;
-        // kCGEventSourceStateCombinedSessionState = 0.
-        let down = |code: u16| unsafe { CGEventSourceKeyState(0, code) };
-        let trigger = match key {
-            TalkKey::Off => false,
-            TalkKey::Fn => {
-                down(KVK_FUNCTION) || unsafe { CGEventSourceFlagsState(0) } & FN_FLAG != 0
-            }
-            TalkKey::RightOption => down(KVK_RIGHT_OPTION),
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceKeyState(state_id: u32, key: u16) -> bool;
+        fn CGEventSourceFlagsState(state_id: u32) -> u64;
+        fn CGEventSourceButtonState(state_id: u32, button: u32) -> bool;
+    }
+
+    const FN_FLAG: u64 = 0x0080_0000;
+    const KVK_FUNCTION: u16 = 0x3F;
+    const KVK_ESCAPE: u16 = 0x35;
+
+    // kCGEventSourceStateCombinedSessionState = 0.
+    fn down(code: u16) -> bool {
+        unsafe { CGEventSourceKeyState(0, code) }
+    }
+
+    fn flags() -> u64 {
+        unsafe { CGEventSourceFlagsState(0) }
+    }
+
+    fn read_keys(key: TalkKey, in_take: bool) -> TalkKeys {
+        let flags = flags();
+        let (trigger, chord) = match key {
+            TalkKey::Off => (false, false),
+            TalkKey::Fn => (down(KVK_FUNCTION) || flags & FN_FLAG != 0, false),
+            TalkKey::Function(_) => (key.keycode().is_some_and(down), false),
+            modifier => modifier_keys(modifier, flags).unwrap_or((false, false)),
         };
-        if !trigger && SESSION.lock().is_none() {
+        if !trigger && !in_take {
             return TalkKeys::default();
         }
+        // Control-click is the Mac's secondary click: a mouse button down
+        // with Control makes the press a shortcut, not dictation.
+        // kCGMouseButtonLeft = 0, Right = 1, Center = 2.
+        let chord = chord
+            || (key == TalkKey::Control
+                && trigger
+                && (0..3u32).any(|button| unsafe { CGEventSourceButtonState(0, button) }));
         // Virtual keycodes 54-63 are the modifiers (Command, Shift, Caps Lock,
-        // Option, Control, Fn); Control is how Flare points, so modifiers
-        // never make the press a shortcut.
-        let other_key = (0..128u16)
-            .filter(|code| !(54..=63).contains(code) && *code != KVK_ESCAPE)
-            .any(down);
+        // Option, Control, Fn); which modifiers make a shortcut is the
+        // talk key's own rule (`modifier_keys`).
+        let own = key.keycode();
+        let other_key = chord
+            || (0..128u16)
+                .filter(|code| !(54..=63).contains(code) && *code != KVK_ESCAPE && Some(*code) != own)
+                .any(down);
         TalkKeys {
             trigger,
             other_key,
@@ -516,39 +797,115 @@ mod mac {
         }
     }
 
+    /// True while Settings records a new talk key, so pressing it there does
+    /// not start a take.
+    pub(super) static CAPTURING: AtomicBool = AtomicBool::new(false);
+    static CAPTURE_CANCEL: AtomicBool = AtomicBool::new(false);
+
+    /// Waits for one key to be pressed and released on its own, and returns
+    /// it. `Ok(None)`: Esc, a cancel, or nothing within 15 seconds.
+    pub(super) fn capture_key() -> Result<Option<TalkKey>, String> {
+        CAPTURE_CANCEL.store(false, Ordering::SeqCst);
+        CAPTURING.store(true, Ordering::SeqCst);
+        let result = (|| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            // Wait for anything still held from the click to be let go.
+            let all_up = || flags() & (SHIFT_FLAG | CONTROL_FLAG | OPTION_FLAG | COMMAND_FLAG | FN_FLAG) == 0
+                && !(0..128u16).any(down);
+            while !all_up() {
+                if Instant::now() > deadline {
+                    return Ok(None);
+                }
+                std::thread::sleep(POLL);
+            }
+            let mut seen: Option<Result<TalkKey, ()>> = None;
+            loop {
+                if CAPTURE_CANCEL.load(Ordering::SeqCst) || Instant::now() > deadline {
+                    return Ok(None);
+                }
+                if down(KVK_ESCAPE) {
+                    return Ok(None);
+                }
+                let keys: Vec<u16> = (0..128u16)
+                    .filter(|code| !(54..=63).contains(code))
+                    .filter(|code| down(*code))
+                    .collect();
+                match captured_key(flags(), down(KVK_FUNCTION), &keys) {
+                    Some(now) => {
+                        seen = match (seen, now) {
+                            (None, now) => Some(now),
+                            (Some(Ok(a)), Ok(b)) if a == b => Some(Ok(a)),
+                            // Two keys together: a combination, not one key.
+                            _ => Some(Err(())),
+                        };
+                    }
+                    None => {
+                        if let Some(pressed) = seen {
+                            return pressed
+                                .map(Some)
+                                .map_err(|()| crate::i18n::t("errors.talkKeyUnsupported"));
+                        }
+                    }
+                }
+                std::thread::sleep(POLL);
+            }
+        })();
+        CAPTURING.store(false, Ordering::SeqCst);
+        result
+    }
+
+    pub(super) fn cancel_capture() {
+        CAPTURE_CANCEL.store(true, Ordering::SeqCst);
+    }
+
     fn run(app: AppHandle) {
         let clock = Instant::now();
-        let mut tracker = TalkTracker::default();
-        let mut key = TalkKey::Off;
+        // One tracker per kind of take: [show, dictate].
+        let mut trackers = [TalkTracker::default(), TalkTracker::default()];
+        let kinds = [TalkKind::Show, TalkKind::Dictate];
+        let mut keys = [TalkKey::Off, TalkKey::Off];
         let mut key_read_at: Option<Instant> = None;
         loop {
-            // The setting changes rarely; read it once a second.
+            // The settings change rarely; read them once a second.
             if key_read_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
-                key = talk_key(&app);
+                let (show, dictate) = talk_keys(&app);
+                keys = [show, dictate];
                 key_read_at = Some(Instant::now());
             }
-            if key == TalkKey::Off && SESSION.lock().is_none() {
-                tracker = TalkTracker::default();
+            let all_off = keys.iter().all(|k| *k == TalkKey::Off);
+            if (all_off || CAPTURING.load(Ordering::SeqCst)) && SESSION.lock().is_none() {
+                trackers = [TalkTracker::default(), TalkTracker::default()];
                 std::thread::sleep(POLL_OFF);
                 continue;
             }
             std::thread::sleep(POLL);
 
-            reconcile(&app, &mut tracker);
-
-            let keys = read_keys(key);
-            let now_ms = clock.elapsed().as_millis() as u64;
-            match tracker.update(keys, now_ms) {
-                Some(TalkAction::Start(mode)) => {
-                    if !try_begin(&app) {
-                        tracker.clear_active();
-                    } else {
-                        tracing::info!(?mode, "talk take starting");
-                    }
+            let running = session_kind();
+            for i in 0..2 {
+                let kind = kinds[i];
+                // While a take runs, only its own key acts; the other is
+                // ignored until let go (Control points during a show take).
+                if running.is_some_and(|k| k != kind) {
+                    trackers[i].hold_off();
+                    continue;
                 }
-                Some(TalkAction::Stop) => request_end(&app, End::Stop),
-                Some(TalkAction::Cancel) => request_end(&app, End::Cancel),
-                None => {}
+                reconcile(&app, &mut trackers[i]);
+                let in_take = session_kind() == Some(kind);
+                let now_ms = clock.elapsed().as_millis() as u64;
+                match trackers[i].update(read_keys(keys[i], in_take), now_ms) {
+                    Some(TalkAction::Start(mode)) => {
+                        if !try_begin(&app, kind) {
+                            trackers[i].clear_active();
+                        } else {
+                            tracing::info!(?mode, ?kind, "talk take starting");
+                            trackers[1 - i].hold_off();
+                            break;
+                        }
+                    }
+                    Some(TalkAction::Stop) => request_end(&app, End::Stop),
+                    Some(TalkAction::Cancel) => request_end(&app, End::Cancel),
+                    None => {}
+                }
             }
         }
     }
@@ -587,7 +944,7 @@ mod mac {
         }
     }
 
-    fn try_begin(app: &AppHandle) -> bool {
+    fn try_begin(app: &AppHandle, kind: TalkKind) -> bool {
         {
             let mut guard = SESSION.lock();
             if guard.is_some() {
@@ -596,7 +953,11 @@ mod mac {
             if app.state::<RecordingController>().dto().phase != RecordingPhase::Idle {
                 return false;
             }
+            // Dictation is started by holding Control, which would otherwise
+            // paint Flare over the screen for the whole take.
+            crate::commands::FLARE_SUPPRESSED.store(kind == TalkKind::Dictate, Ordering::SeqCst);
             *guard = Some(Session {
+                kind,
                 phase: Phase::Starting,
                 recording_id: None,
                 dir: None,
@@ -627,7 +988,7 @@ mod mac {
                 }
                 Err(err) => {
                     tracing::warn!("talk take did not start: {err:#}");
-                    *SESSION.lock() = None;
+                    clear_session();
                     notify(
                         &app,
                         &crate::i18n::t_with(
@@ -725,7 +1086,7 @@ mod mac {
 
     /// Stops (unless it already stopped elsewhere), then pastes or discards.
     fn end(app: &AppHandle, how: End, already_stopped: bool) {
-        let (recording_id, dir, target, started) = {
+        let (kind, recording_id, dir, target, started) = {
             let mut guard = SESSION.lock();
             let Some(session) = guard.as_mut() else {
                 return;
@@ -735,9 +1096,11 @@ mod mac {
             }
             session.phase = Phase::Finishing;
             match (session.recording_id.clone(), session.dir.clone()) {
-                (Some(id), Some(dir)) => (id, dir, session.target, session.started),
+                (Some(id), Some(dir)) => (session.kind, id, dir, session.target, session.started),
                 _ => {
                     *guard = None;
+                    drop(guard);
+                    crate::commands::FLARE_SUPPRESSED.store(false, Ordering::SeqCst);
                     return;
                 }
             }
@@ -746,6 +1109,7 @@ mod mac {
         tauri::async_runtime::spawn(async move {
             finish(
                 &app,
+                kind,
                 how,
                 already_stopped,
                 &recording_id,
@@ -754,12 +1118,13 @@ mod mac {
                 started,
             )
             .await;
-            *SESSION.lock() = None;
+            clear_session();
         });
     }
 
     async fn finish(
         app: &AppHandle,
+        kind: TalkKind,
         how: End,
         already_stopped: bool,
         recording_id: &str,
@@ -797,18 +1162,43 @@ mod mac {
                 return;
             }
         }
-        let style = paste_style(app);
-        let words = if style == PasteStyle::Path {
-            None
-        } else {
-            wait_for_words(dir).await
+        let wait = match kind {
+            TalkKind::Show => WORDS_WAIT,
+            TalkKind::Dictate => DICTATE_WORDS_WAIT,
         };
-        let Some(text) = compose_paste(style, words.as_deref(), &arec_of(dir)) else {
-            notify(app, &crate::i18n::t("notifications.talkNoWords"));
-            return;
+        let words = match wait_for_words(dir, wait).await {
+            Words::Done(words) => words,
+            // Show pastes the path without the words; the AREC fills in.
+            Words::NotReady if kind == TalkKind::Show => None,
+            // Dictation without words has nothing to paste, and the words
+            // may still come: keep the take rather than trash it.
+            Words::NotReady => {
+                notify(app, &crate::i18n::t("notifications.dictateNotReady"));
+                return;
+            }
         };
-        if !crate::clipboard_history::paste_text_into(app, &text, target).await {
-            notify(app, &crate::i18n::t("notifications.talkCopiedOnly"));
+        match compose_paste(kind, words.as_deref(), &arec_of(dir)) {
+            Some(text) => {
+                if !crate::clipboard_history::paste_text_into(app, &text, target).await {
+                    notify(app, &crate::i18n::t("notifications.talkCopiedOnly"));
+                }
+            }
+            None => notify(
+                app,
+                &crate::i18n::t(match kind {
+                    TalkKind::Show => "notifications.talkNoWords",
+                    TalkKind::Dictate => "notifications.dictateNoWords",
+                }),
+            ),
+        }
+        // Dictation wanted the words, not a recording of the screen: once
+        // transcription has finished (words pasted, or nothing heard), move
+        // it to the Trash. This also stops its moment selection, so the next
+        // take does not wait for it.
+        if kind == TalkKind::Dictate {
+            if let Err(err) = crate::local::discard(app, dir.to_path_buf()).await {
+                tracing::warn!("dictation take could not be discarded: {err:#}");
+            }
         }
     }
 }
@@ -928,25 +1318,85 @@ mod tests {
     }
 
     #[test]
-    fn paste_puts_the_words_first_then_the_path() {
+    fn show_pastes_the_words_then_the_path_and_dictate_only_the_words() {
         let arec = Path::new("/r/recording.arec");
         assert_eq!(
-            compose_paste(PasteStyle::WordsAndPath, Some("  make this blue "), arec).unwrap(),
+            compose_paste(TalkKind::Show, Some("  make this blue "), arec).unwrap(),
             "make this blue\n\nClipy recording: /r/recording.arec"
         );
         assert_eq!(
-            compose_paste(PasteStyle::WordsAndPath, None, arec).unwrap(),
+            compose_paste(TalkKind::Show, None, arec).unwrap(),
             "Clipy recording: /r/recording.arec"
         );
+        assert_eq!(compose_paste(TalkKind::Dictate, Some(" hi "), arec).unwrap(), "hi");
+        assert_eq!(compose_paste(TalkKind::Dictate, Some("  "), arec), None);
+        assert_eq!(compose_paste(TalkKind::Dictate, None, arec), None);
+    }
+
+    #[test]
+    fn option_shows_and_control_dictates_by_default() {
+        assert_eq!(resolve_keys(None, None), (TalkKey::Option, TalkKey::Control));
+        // Someone who made Control their show key keeps it; dictation steps aside.
         assert_eq!(
-            compose_paste(PasteStyle::Path, Some("x"), arec).unwrap(),
-            "/r/recording.arec"
+            resolve_keys(Some(TalkKey::Control), None),
+            (TalkKey::Control, TalkKey::Off)
         );
         assert_eq!(
-            compose_paste(PasteStyle::Words, Some("hi"), arec).unwrap(),
-            "hi"
+            resolve_keys(Some(TalkKey::Fn), Some(TalkKey::Fn)),
+            (TalkKey::Fn, TalkKey::Off)
         );
-        assert_eq!(compose_paste(PasteStyle::Words, Some("  "), arec), None);
+        assert_eq!(
+            resolve_keys(Some(TalkKey::Off), Some(TalkKey::Off)),
+            (TalkKey::Off, TalkKey::Off)
+        );
+        assert_eq!(
+            resolve_keys(Some(TalkKey::RightOption), Some(TalkKey::Fn)),
+            (TalkKey::RightOption, TalkKey::Fn)
+        );
+    }
+
+    #[test]
+    fn option_and_right_option_cannot_split_between_show_and_dictate() {
+        assert!(TalkKey::Option.overlaps(TalkKey::RightOption));
+        assert!(TalkKey::RightOption.overlaps(TalkKey::Option));
+        assert!(TalkKey::Control.overlaps(TalkKey::Control));
+        assert!(!TalkKey::Off.overlaps(TalkKey::Off));
+        assert!(!TalkKey::Option.overlaps(TalkKey::Control));
+        assert!(!TalkKey::RightShift.overlaps(TalkKey::Fn));
+        assert_eq!(
+            resolve_keys(None, Some(TalkKey::RightOption)),
+            (TalkKey::Option, TalkKey::Off)
+        );
+        assert_eq!(
+            resolve_keys(Some(TalkKey::RightOption), Some(TalkKey::Option)),
+            (TalkKey::RightOption, TalkKey::Off)
+        );
+    }
+
+    #[test]
+    fn dictation_words_are_settled_only_after_transcription() {
+        assert_eq!(words_settled("recording"), None);
+        assert_eq!(words_settled("transcribing"), None);
+        assert_eq!(words_settled("failed"), Some(false));
+        for stage in ["selecting", "extracting", "ready"] {
+            assert_eq!(words_settled(stage), Some(true));
+        }
+    }
+
+    #[test]
+    fn a_key_held_through_the_other_take_waits_to_be_let_go() {
+        let mut tracker = TalkTracker::default();
+        // Control held to point while a show take ran.
+        tracker.hold_off();
+        assert_eq!(tracker.update(keys(true), 0), None);
+        assert_eq!(tracker.update(keys(true), 2_000), None);
+        assert_eq!(tracker.update(keys(false), 2_100), None);
+        // A fresh hold afterwards starts as usual.
+        assert_eq!(tracker.update(keys(true), 3_000), None);
+        assert_eq!(
+            tracker.update(keys(true), 3_000 + HOLD_START_MS),
+            Some(TalkAction::Start(TalkMode::Hold))
+        );
     }
 
     #[test]
@@ -967,17 +1417,129 @@ mod tests {
     }
 
     #[test]
+    fn option_sides_come_from_the_device_flags() {
+        // Flags read on a MacBook Pro keyboard, 2026-11-28: Right Option
+        // 0x80140, left Option 0x80120.
+        assert_eq!(modifier_keys(TalkKey::RightOption, 0x80140), Some((true, false)));
+        assert_eq!(modifier_keys(TalkKey::RightOption, 0x80120), Some((false, false)));
+        assert_eq!(modifier_keys(TalkKey::Option, 0x80120), Some((true, false)));
+        assert_eq!(modifier_keys(TalkKey::Option, 0x80140), Some((true, false)));
+        assert_eq!(modifier_keys(TalkKey::Option, 0x100), Some((false, false)));
+    }
+
+    #[test]
+    fn another_modifier_makes_the_press_a_shortcut() {
+        // Option with Shift or Command is a shortcut; with Control it is
+        // Flare pointing during the take.
+        assert_eq!(modifier_keys(TalkKey::Option, 0xA0120), Some((true, true)));
+        assert_eq!(modifier_keys(TalkKey::Option, 0x180128), Some((true, true)));
+        assert_eq!(modifier_keys(TalkKey::Option, 0xC0121), Some((true, false)));
+        // Control+Shift is the pointer outside a recording.
+        assert_eq!(modifier_keys(TalkKey::Control, 0x60103), Some((true, true)));
+        assert_eq!(modifier_keys(TalkKey::Control, 0x40101), Some((true, false)));
+        // Control points during a Right Shift take.
+        assert_eq!(modifier_keys(TalkKey::RightShift, 0x60105), Some((true, false)));
+        assert_eq!(modifier_keys(TalkKey::RightShift, 0x120104), Some((true, true)));
+        assert_eq!(modifier_keys(TalkKey::Fn, 0x800100), None);
+    }
+
+    #[test]
+    fn a_single_key_press_is_captured_by_name() {
+        assert_eq!(captured_key(0x80120, false, &[]), Some(Ok(TalkKey::Option)));
+        assert_eq!(captured_key(0x80140, false, &[]), Some(Ok(TalkKey::RightOption)));
+        assert_eq!(captured_key(0x40101, false, &[]), Some(Ok(TalkKey::Control)));
+        assert_eq!(captured_key(0x100110, false, &[]), Some(Err(())));
+        assert_eq!(captured_key(0x20104, false, &[]), Some(Ok(TalkKey::RightShift)));
+        assert_eq!(captured_key(0x800100, false, &[]), Some(Ok(TalkKey::Fn)));
+        assert_eq!(captured_key(0x100, false, &[96]), Some(Ok(TalkKey::Function(5))));
+        assert_eq!(captured_key(0x100, false, &[]), None);
+    }
+
+    #[test]
+    fn letters_combinations_and_left_command_are_refused() {
+        // A letter.
+        assert_eq!(captured_key(0x100, false, &[0]), Some(Err(())));
+        // Option+A.
+        assert_eq!(captured_key(0x80120, false, &[0]), Some(Err(())));
+        // Left Command and left Shift alone.
+        assert_eq!(captured_key(0x100108, false, &[]), Some(Err(())));
+        assert_eq!(captured_key(0x20102, false, &[]), Some(Err(())));
+    }
+
+    fn run_with_chords(steps: &[(bool, bool, u64)]) -> Vec<TalkAction> {
+        let mut tracker = TalkTracker::default();
+        steps
+            .iter()
+            .filter_map(|&(trigger, other_key, at)| {
+                tracker.update(
+                    TalkKeys {
+                        trigger,
+                        other_key,
+                        ..TalkKeys::default()
+                    },
+                    at,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn holding_the_key_during_hands_free_points_and_only_a_tap_stops() {
+        assert_eq!(
+            run(&[
+                (true, 0),
+                (false, 120),
+                (true, 300),
+                (false, 400),
+                // Held for two seconds to point (Flare): the take goes on.
+                (true, 2_000),
+                (true, 4_000),
+                (false, 4_100),
+                // A quick tap ends it.
+                (true, 6_000),
+                (false, 6_100),
+            ]),
+            vec![TalkAction::Start(TalkMode::HandsFree), TalkAction::Stop]
+        );
+    }
+
+    #[test]
+    fn a_key_pressed_while_holding_to_talk_cancels_the_take() {
+        assert_eq!(
+            run_with_chords(&[
+                (true, false, 0),
+                (true, false, 400),
+                // Ctrl+C after a slow press.
+                (true, true, 900),
+                (true, false, 1_000),
+                (false, false, 1_100),
+            ]),
+            vec![TalkAction::Start(TalkMode::Hold), TalkAction::Cancel]
+        );
+    }
+
+    #[test]
+    fn option_is_the_default_talk_key() {
+        assert_eq!(TalkKey::default(), TalkKey::Option);
+    }
+
+    #[test]
     fn settings_round_trip() {
-        for key in [TalkKey::Off, TalkKey::Fn, TalkKey::RightOption] {
+        for key in [
+            TalkKey::Off,
+            TalkKey::Option,
+            TalkKey::RightOption,
+            TalkKey::Control,
+            TalkKey::Fn,
+            TalkKey::RightShift,
+            TalkKey::Function(1),
+            TalkKey::Function(20),
+        ] {
             assert_eq!(TalkKey::parse(key.as_str()), Some(key));
         }
-        for style in [
-            PasteStyle::WordsAndPath,
-            PasteStyle::Path,
-            PasteStyle::Words,
-        ] {
-            assert_eq!(PasteStyle::parse(style.as_str()), Some(style));
-        }
-        assert_eq!(TalkKey::parse("right_command"), None);
+        assert_eq!(TalkKey::parse("f21"), None);
+        assert_eq!(TalkKind::parse("show"), Some(TalkKind::Show));
+        assert_eq!(TalkKind::parse("dictate"), Some(TalkKind::Dictate));
+        assert_eq!(TalkKind::parse("words"), None);
     }
 }
